@@ -7608,7 +7608,7 @@ body.jg-online-mode #jgUSpeedPanel{
     <label id="customByoWrap" hidden>自訂讀秒（秒）<input id="customByoTime" type="number" min="1" max="99" value="30"></label>
     <label>讀秒次數<input id="byoCount" type="number" min="1" max="20" value="3"></label>
     <label>聲音<select id="soundOn"><option value="1">開</option><option value="0">關</option></select></label>
-    <label>最後5秒語音<select id="voiceCountdownOn"><option value="1">開</option><option value="0">關</option></select></label>
+    <label>讀秒語音（網路10秒／本機5秒）<select id="voiceCountdownOn"><option value="1">開</option><option value="0">關</option></select></label>
     <label>AI 對局提示<select id="gameHintOn"><option value="0" selected>關閉</option><option value="1">開啟</option></select></label>
   </div>
   <button class="action" id="startHumanBtn" style="width:100%;margin-top:12px">開始新對局</button>
@@ -12612,7 +12612,7 @@ function updateClockUI(){
       $(byoId).innerHTML=inByo
         ? `${rankHtml}讀秒 ${Math.ceil(v.byo)}秒｜剩餘 ${v.periods} 次`
         : `${rankHtml}讀秒 ${state.onlineRoom.byo_seconds||30}秒 × ${state.onlineRoom.byo_periods||3}次`;
-      const box=$(boxId);box.classList.toggle('active',onlineReadyToPlay(state.onlineRoom)&&state.onlineRoom.turn===c);box.classList.toggle('danger',inByo&&v.byo<=10);
+      const box=$(boxId);box.classList.toggle('active',onlineReadyToPlay(state.onlineRoom)&&state.onlineRoom.turn===c);box.classList.toggle('danger',inByo);
     }
     $("clockSoundIcon").textContent=state.sound?'🔊':'🔇';return;
   }
@@ -16805,80 +16805,61 @@ function patch(){
      3) 真人網路對弈讀秒監聽
         原本 online clock 只顯示時間，沒有呼叫 clockBeep。
      ========================================================= */
-  let lastRoomId="";
-  let lastTurn="";
-  let lastWhole=null;
-  let lastPeriods=null;
-  let wasInByo=false;
-
-  function speakByoStart(){
-    if(!state.sound)return;
-    try{
-      clockBeep(10);
-      if(state.voiceCountdown && "speechSynthesis" in window){
-        speechSynthesis.cancel();
-        const u=new SpeechSynthesisUtterance("進入讀秒");
-        u.lang="zh-TW";
-        u.rate=1.05;
-        u.volume=.9;
-        speechSynthesis.speak(u);
-      }
-    }catch(_){}
+  // Joy Go online Chinese countdown: presentation only, never writes clock state.
+  let roomKey="", turnKey="", previous=null, entered=false, resultSpoken=false, speaking=false;
+  const digits=["零","一","二","三","四","五","六","七","八","九","十"];
+  function cancelVoice(){
+    if(speaking && "speechSynthesis" in window){try{speechSynthesis.cancel()}catch(_){}}
+    speaking=false;
   }
-
+  function say(text){
+    if(!state.sound || !state.voiceCountdown || !("speechSynthesis" in window))return false;
+    try{
+      cancelVoice();
+      const u=new SpeechSynthesisUtterance(text);
+      const voices=speechSynthesis.getVoices();
+      const voice=voices.find(v=>/^zh[-_]TW$/i.test(v.lang)&&/female|Mei-Jia|Hsiao|曉|美佳/i.test(v.name)) || voices.find(v=>/^zh[-_]TW$/i.test(v.lang)) || voices.find(v=>/^zh/i.test(v.lang));
+      if(voice)u.voice=voice;
+      u.lang="zh-TW";u.rate=1.25;u.volume=1;
+      speaking=true;u.onend=u.onerror=()=>{speaking=false};
+      speechSynthesis.speak(u);return true;
+    }catch(_){return false}
+  }
   function onlineByoSoundTick(){
-    if(!state.onlineMode || !state.onlineRoom || state.onlineRoom.status!=="playing"){
-      lastRoomId="";lastTurn="";lastWhole=null;lastPeriods=null;wasInByo=false;
+    const r=state.onlineRoom, mine=state.onlineColor;
+    if(!state.onlineMode || !r || state.spectatorMode || !["B","W"].includes(mine)){
+      cancelVoice();roomKey="";turnKey="";previous=null;entered=false;resultSpoken=false;return;
+    }
+    if(String(r.id)!==roomKey){cancelVoice();roomKey=String(r.id);turnKey="";previous=null;entered=false;resultSpoken=false;}
+    if(r.status==="ended"){
+      if(!resultSpoken && previous && ["B+T","W+T"].includes(r.result)){
+        resultSpoken=true;say(r.result==="W+T"?"黑棋超時，白棋勝":"白棋超時，黑棋勝");
+      }
       return;
     }
-
-    const room=state.onlineRoom;
-    const roomId=String(room.id||"");
-    const turn=room.turn==="W"?"W":"B";
-
-    if(roomId!==lastRoomId || turn!==lastTurn){
-      lastRoomId=roomId;
-      lastTurn=turn;
-      lastWhole=null;
-      lastPeriods=null;
-      wasInByo=false;
+    if(!onlineReadyToPlay(r) || !r.turn_started_at || r.turn!==mine){cancelVoice();turnKey="";return;}
+    const key=String(r.turn_started_at);
+    const v=onlineClockValues()?.[mine];if(!v)return;
+    const whole=Math.max(0,Math.ceil(v.byo));
+    const inByo=v.main<=0, periods=Number(v.periods);
+    const old=previous, newTurn=key!==turnKey;
+    turnKey=key;previous={inByo,periods,whole};
+    if(!state.sound){cancelVoice();if(inByo)entered=true;return;}
+    if(!inByo){entered=false;return;}
+    if(periods<=0){cancelVoice();return;}
+    if(!entered){
+      entered=true;
+      // On reconnect already in overtime, do not replay the start announcement.
+      if(old && !old.inByo){if(!say("開始讀秒"))clockBeep(10);return;}
     }
-
-    let values;
-    try{ values=onlineClockValues(); }catch(_){ return; }
-    const v=values?.[turn];
-    if(!v)return;
-
-    const inByo=Number(v.main)<=0;
-    if(!inByo){
-      wasInByo=false;
-      lastWhole=null;
-      lastPeriods=Number(v.periods||0);
-      return;
+    if(!newTurn && old && old.inByo && periods<old.periods && whole>10){
+      if(!say(periods===1?"最後一次讀秒":"剩餘"+periods+"次讀秒"))clockBeep(0);return;
     }
-
-    const periods=Number(v.periods||0);
-    const whole=Math.max(0,Math.ceil(Number(v.byo||0)));
-
-    if(!wasInByo){
-      wasInByo=true;
-      lastPeriods=periods;
-      lastWhole=whole;
-      speakByoStart();
-      return;
-    }
-
-    /* 新一個讀秒期 */
-    if(lastPeriods!==null && periods!==lastPeriods){
-      lastPeriods=periods;
-      lastWhole=null;
-      clockBeep(0);
-    }
-
-    /* 最後 10 秒每秒提示；5~1 秒沿用 clockBeep 內建中文語音 */
-    if(whole<=10 && whole>=1 && whole!==lastWhole){
-      lastWhole=whole;
-      clockBeep(whole);
+    if((whole===20 || (whole>=1 && whole<=10)) && (newTurn || !old || !old.inByo || old.whole!==whole || old.periods!==periods)){
+      if(!say(whole===20?"二十秒":digits[whole])){
+        // Avoid the legacy five-second speech path when voice is disabled.
+        clockBeep(whole);
+      }
     }
   }
 
@@ -16889,7 +16870,7 @@ function patch(){
     const icon=e.target?.closest?.("#clockSoundIcon");
     if(!icon)return;
     state.sound=!state.sound;
-    if(state.sound)unlockOnce();
+    if(state.sound){unlockOnce();if(state.onlineMode)say("中文讀秒已開啟");}else cancelVoice();
     updateClockUI();
     toast("讀秒聲音："+(state.sound?"開":"關"));
   },true);
